@@ -88,29 +88,29 @@ NEW_METHOD = '''    def note_lidar(self, msg: object) -> None:
         yaw = float(odom.orientation.euler.z)
         world = _scan_in_world(np.asarray(pts, dtype=np.float32), rx, ry, yaw)
         near = np.hypot(world[:, 0] - rx, world[:, 1] - ry)
-        nearby = world[near < 1.6]
-        near_n = near[near < 1.6]
+        nearby = world[near < 2.2]
+        near_n = near[near < 2.2]
         if len(nearby) < 30:
             return False
         # Floor returns sit under the robot, so they stay in the ground estimate.
         ground = float(np.percentile(nearby[:, 2], 15))
         # Ignore the body and the ground immediately in front of the feet.
         band = nearby[
-            (near_n > 0.50)
+            (near_n > 0.40)  # DIMOS_NAV_STOP_DISTANCE_V1
             & (nearby[:, 2] > ground + 0.25)
             & (nearby[:, 2] <= ground + 1.0)
         ]
         self._live_hit_n = 0
         self._live_hit_m = -1.0
-        if len(band) < 15:
+        if len(band) < 8:
             return False
-        poly = _path_ahead(path, idx, rx, ry, 1.2)
+        poly = _path_ahead(path, idx, rx, ry, 1.8)
         if poly is None:
             return False
-        count, nearest = _polyline_stats(band[:, :2], poly, radius=0.25, min_ahead=0.55)
+        count, nearest = _polyline_stats(band[:, :2], poly, radius=0.32, min_ahead=0.40)
         self._live_hit_n = count
         self._live_hit_m = nearest
-        return count >= 15
+        return count >= 8
 
     def _yaw_only_ignored(self, odom_yaw: float, commanding: bool) -> bool:
 '''
@@ -315,21 +315,21 @@ V1_BAND = """        band = nearby[
 
 V2_BAND = """        # DIMOS_NAV_LIVE_CLOUD_V2 — ignore the body and the ground at the feet.
         band = nearby[
-            (near_n > 0.50)
+            (near_n > 0.40)  # DIMOS_NAV_STOP_DISTANCE_V1
             & (nearby[:, 2] > ground + 0.25)
             & (nearby[:, 2] <= ground + 1.0)
         ]
         self._live_hit_n = 0
         self._live_hit_m = -1.0
-        if len(band) < 15:
+        if len(band) < 8:
             return False
-        poly = _path_ahead(path, idx, rx, ry, 1.2)
+        poly = _path_ahead(path, idx, rx, ry, 1.8)
         if poly is None:
             return False
-        count, nearest = _polyline_stats(band[:, :2], poly, radius=0.25, min_ahead=0.55)
+        count, nearest = _polyline_stats(band[:, :2], poly, radius=0.32, min_ahead=0.40)
         self._live_hit_n = count
         self._live_hit_m = nearest
-        return count >= 15
+        return count >= 8
 """
 
 OLD_STUCK = """                if state in ("initial_rotation", "final_rotation"):

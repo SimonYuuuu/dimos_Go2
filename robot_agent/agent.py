@@ -727,6 +727,12 @@ def _dog_pose() -> dict | None:
 
 @app.get("/api/v1/status")
 def status():
+    # The console polls this every couple of seconds. Patrol treats a stale file
+    # as "the operator can no longer see the dog" and stops until polls resume.
+    try:
+        _write_json(DATA / "console-heartbeat.json", {"t": time.time()})
+    except OSError:
+        pass
     control = _read_json(CONTROL_FILE, {})
     patrol = _read_json(STATUS_FILE, {"phase": "idle", "message": "No patrol status yet."})
     if not isinstance(control, dict):
@@ -1198,6 +1204,8 @@ def start_patrol():
         safe_route = re.sub(r"[^A-Za-z0-9._-]", "_", route_name)[:80] or "route"
         task_log = PROJECT / "logs" / f"patrol-{stamp}-{safe_route}.jsonl"
         task_log.parent.mkdir(parents=True, exist_ok=True)
+        image_dir = PROJECT / "patrol_image" / task_log.stem
+        image_dir.mkdir(parents=True, exist_ok=True)
         _write_json(
             DATA / "patrol-task.json",
             {
@@ -1228,6 +1236,9 @@ def start_patrol():
             PATROL_SPEED_FILE=str(SPEED_FILE),
             PATROL_BATTERY_FILE=str(DATA / "battery.json"),
             PATROL_TASK_LOG=str(task_log),
+            PATROL_IMAGE_DIR=str(image_dir),
+            PATROL_PATH_WAIT_FILE=str(DATA / "path-wait.json"),
+            PATROL_CONSOLE_HEARTBEAT=str(DATA / "console-heartbeat.json"),
         )
         # Prefer explicit agent env; fall back to robot_agent/.env via start_patrol.sh.
         if os.environ.get("PATROL_LOCALIZE_ONLY"):

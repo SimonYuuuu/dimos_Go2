@@ -46,7 +46,7 @@ python3 -m venv .venv
 ```bash
 # Orin（狗上）
 cd ~/dimos_Go2
-git checkout slam_wire_test   # 或你的工作分支
+git checkout slam_lab_test_ready   # 或你的工作分支
 ./scripts/bootstrap.sh --role orin
 # 若尚无 DimOS 虚拟环境且 Orin 能上网：
 # ./scripts/bootstrap.sh --role orin --install-dimos
@@ -54,7 +54,7 @@ git checkout slam_wire_test   # 或你的工作分支
 
 # 上位机
 cd ~/dimos_Go2
-git checkout slam_wire_test
+git checkout slam_lab_test_ready
 ./scripts/bootstrap.sh --role host
 # 与 Orin 已有 token 对齐（需 SSH 通）：
 # ./scripts/bootstrap.sh --role host --pull-token-from go2-orin
@@ -62,6 +62,8 @@ git checkout slam_wire_test
 ```
 
 浏览器打开 `http://127.0.0.1:7781/`。`bootstrap.sh` 会：从 `.env.example` 生成 gitignored `.env`、创建 `remote_client/.venv`、在 Orin 上准备 turbojpeg、必要时安装 DimOS、并补全 `~/.ssh/config` 链路别名。
+
+给 Orin 增加一个开机就连的 WiFi（WPA-PSK）：`sudo ./scripts/orin_wifi.sh add <id> "<SSID>" "<密码>"`。连接名用 `<id>`，并设为首选。密码只留在本机 NetworkManager 里，不要写进 Git。
 
 上位机↔Orin 链路用同一套启动脚本切换（不要另起无线入口）：
 
@@ -110,8 +112,11 @@ cd /opt/dimos_Go2
 3. **路线编辑**：在地图上设置唯一出发/最终返航点、巡检点及停留时间；可优化近似 XY 直线顺序。检查路线与可通行空间后保存；替换地图后重新核对坐标。
 4. **启动**：定位成功后 Orin 还会等待实时 `/global_costmap` 首次有效更新，确认导航代价图就绪才下发起点/巡检目标；最长 60 秒，超时不发送运动目标并报错。然后选择立即开始或预约一次；选只运行一轮或持续循环至时长结束。持续循环的间隔 `0` 表示马上开始下一轮；循环轮次之间不回起点。任务时长到期或人工结束时，Orin 从当前位置返航。
 5. **火情**：当前未接相机/火情检测器时显示 `NaN`。未来检测端在 Orin 本地调用 `POST /api/v1/fire-signal`，提交 `{"state":"Fire_alarm","source":"thermal-camera"}` 或 `{"state":"Safe","source":"operator-confirmation"}`。Fire_alarm 会锁存暂停且不发新运动目标；Safe 之后才恢复。事件会传到远端并存档。硬件急停必须独立有效。
-6. **断网**：导航和避障留在 Orin。上位机调度台是直接访问 Orin 的地址（iPhone 热点上一般是 `172.20.10.4:8787`），不是经 SSH 隧道。热点上 Orin 掉线后，页面停在断线前的状态，本机 `logs/` 也不再增长；狗上的巡检继续，完整记录在 Orin 的 `logs/patrol-*.jsonl`。网络恢复后调度台按事件序号把缺口补回本机。
-7. **时钟**：任务日志里的 `t` 是 UTC。Orin 若停在出厂时间或时区是 UTC，和上位机的北京时间对不上。调度台连上后若两边相差 5 秒以上，或时区不是 `Asia/Shanghai`，会把上位机的 UTC 推给 Orin。Orin 上需要一次性安装（要 sudo）：`sudo ./scripts/orin_timesync.sh install`。装好之后对时和时区都不需要再输入密码。
+6. **断网**：导航留在 Orin。上位机调度台直接访问 Orin 的地址（iPhone 热点上一般是 `172.20.10.4:8787`），不是经 SSH 隧道。控制台曾经连上过之后，若大约 8 秒没有再轮询，狗停在当前路径上，任务保留，不改道、不返航。页面重新开始要状态后，沿原来的目标继续，不用再确认位姿，也不用重新点开始。任务日志写 `link_lost` 和 `link_back`。WiFi 重连靠 Orin 已保存的首选网络（开机时大约试 90 秒；运行中掉线由系统自动重连）。地址如果变了，要改上位机里的 Orin 地址，否则页面仍找旧地址。断线期间本机 `logs/` 先停，恢复后按事件序号把缺口补回。
+7. **巡检照片**：到达每个巡检点时用机身前摄像头存一张图，目录是 `patrol_image/<任务日志同名>/`，文件名是本地时间、点号和当时火情，例如 `20261201-164937+0800_wp7_NaN.jpg`。`reached` 日志的 `image` 字段就是这个文件名。没有新画面时该字段为空，巡检继续。
+8. **障碍**：行走中不再绕开突然出现的障碍。代价地图向前看 1.6 m；实时雷达看到路径前方 1.8 m 内的障碍就停，障碍离开这段距离后再沿原路径走。按当前行走速度，停稳时离障碍应大于 0.7 m。地图里已经有的货架，出发前规划路线时仍会绕开。
+9. **遥控器**：行走指令发得很密，遥控器的停止容易被下一条行走指令盖掉。程序在看到遥控器按键（先松开，再连续两帧按下）后停止下发行走、补一次 StopMove，并把任务标为原地结束。2026-12-01 的实测里这条没有记进日志，阻尼要点多次才压过行走指令，不能把它当成已经可靠的急停。人在旁边时仍要以遥控器阻尼作为最后手段。
+10. **时钟**：任务日志里的 `t` 是 UTC。Orin 若停在出厂时间或时区是 UTC，和上位机的北京时间对不上。调度台连上后若两边相差 5 秒以上，或时区不是 `Asia/Shanghai`，会把上位机的 UTC 推给 Orin。Orin 上需要一次性安装（要 sudo）：`sudo ./scripts/orin_timesync.sh install`。装好之后对时和时区都不需要再输入密码。
 
 ## 巡检定位
 

@@ -150,6 +150,102 @@ def fire_state(control_file: Path | None) -> str:
     return str(read_control(control_file).get("fire_state", "NaN"))
 
 
+_camera_frame: dict[str, object] = {"msg": None, "at": 0.0}
+
+
+def _remember_frame(msg: object) -> None:
+    _camera_frame["msg"] = msg
+    _camera_frame["at"] = time.monotonic()
+
+
+def watch_camera() -> None:
+    """Keep the newest Go2 camera frame. A missing camera must not stop patrol."""
+    try:
+        from dimos.msgs.sensor_msgs.Image import Image
+    except Exception as exc:
+        print(f"patrol photo: camera type unavailable: {exc}", flush=True)
+        return
+    try:
+        make_transport("color_image", Image).subscribe(_remember_frame)
+    except Exception as exc:
+        print(f"patrol photo: camera subscribe failed: {exc}", flush=True)
+
+
+def photo_name(when: datetime, waypoint_id: int, fire: str) -> str:
+    """Local clock plus the fire result, with the point id so names stay unique."""
+    stamp = when.astimezone().strftime("%Y%m%d-%H%M%S%z")
+    safe_fire = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in fire) or "NaN"
+    return f"{stamp}_wp{waypoint_id}_{safe_fire}.jpg"
+
+
+def capture_waypoint_photo(control_file: Path | None, cycle: int, waypoint_id: int) -> str:
+    """Save one frame into the current task folder. Returns the file name, or ''."""
+    folder = os.environ.get("PATROL_IMAGE_DIR", "").strip()
+    if not folder:
+        return ""
+    msg = _camera_frame["msg"]
+    age = time.monotonic() - float(_camera_frame["at"] or 0.0)
+    fire = fire_state(control_file)
+    if msg is None or age > 3.0:
+        print(f"patrol photo: no fresh camera frame at waypoint {waypoint_id}", flush=True)
+        return ""
+    name = photo_name(datetime.now(timezone.utc), waypoint_id, fire)
+    path = Path(folder) / name
+    if path.exists():
+        name = name.replace(".jpg", f"_c{cycle}.jpg")
+        path = Path(folder) / name
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        saved = bool(msg.save(str(path)))  # type: ignore[attr-defined]
+    except Exception as exc:
+        print(f"patrol photo: save failed: {exc}", flush=True)
+        return ""
+    if not saved or not path.is_file():
+        print(f"patrol photo: save failed for {name}", flush=True)
+        return ""
+    print(f"patrol photo: {path}", flush=True)
+    return name
+
+
+_LINK_HOLD_S = 8.0
+_link_seen = False
+
+
+def console_link_down() -> bool:
+    """True only after this run has seen the console, and that beat then went stale.
+
+    No heartbeat file means the console is not in use. The patrol keeps walking
+    instead of stopping a task that nobody was watching.
+    """
+    global _link_seen
+    raw = os.environ.get("PATROL_CONSOLE_HEARTBEAT", "").strip()
+    if not raw:
+        return False
+    try:
+        data = json.loads(Path(raw).read_text(encoding="utf-8"))
+        age = time.time() - float(data.get("t", 0.0))
+    except (OSError, ValueError, TypeError):
+        return _link_seen
+    if age <= _LINK_HOLD_S:
+        _link_seen = True
+        return False
+    return _link_seen
+
+
+def path_waiting() -> bool:
+    """True while the planner is stopped on the current path for an obstacle."""
+    raw = os.environ.get("PATROL_PATH_WAIT_FILE", "").strip()
+    if not raw:
+        return False
+    try:
+        data = json.loads(Path(raw).read_text(encoding="utf-8"))
+        if time.time() - float(data.get("t", 0.0)) > 2.0:
+            return False
+        return bool(data.get("waiting"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def log_task(event: str, **fields: object) -> None:
     """One JSON line per patrol event, in the task file named by PATROL_TASK_LOG."""
     global _task_seq
@@ -236,6 +332,7 @@ def run_patrol(
 
     # Use DimOS factory so Zenoh keys are `dimos/<name>/...` (leading `/` is illegal).
     goal_request = make_transport("goal_request", PoseStamped)
+    watch_camera()
     reached = make_transport("goal_reached", Bool)
     stop_movement = make_transport("stop_movement", Bool)
     costmap_ready = threading.Event()
@@ -323,6 +420,8 @@ def run_patrol(
         goal_deadline = time.monotonic() + GOAL_TIMEOUT_S
         last_send = time.monotonic()
         paused = False
+        link_hold = False
+        waiting_for_obstacle = False
         last_tf = transform_signature(transform_file)
         last_pub = (world_x, world_y)
         while True:
@@ -346,6 +445,62 @@ def run_patrol(
                     return "stop"
                 time.sleep(0.1)
                 continue
+            if console_link_down():
+                if not link_hold:
+                    stop_movement.broadcast(None, Bool(data=True))
+                    link_hold = True
+                    log_task(
+                        "link_lost",
+                        cycle=cycle_number,
+                        waypoint_id=index,
+                        x=x,
+                        y=y,
+                        fire=fire_state(control_file),
+                        soc=battery_soc(),
+                        message="与上位机失联，已停车，网络恢复后继续原路径",
+                    )
+                    write_status(
+                        status_file,
+                        phase="paused_link",
+                        cycle=cycle_number,
+                        index=index,
+                        total=total,
+                        x=x,
+                        y=y,
+                        message="与上位机失联，已停车，网络恢复后继续原路径",
+                    )
+                if battery_low():
+                    return "battery"
+                if stop_requested():
+                    return "stop"
+                goal_deadline = time.monotonic() + GOAL_TIMEOUT_S
+                time.sleep(0.1)
+                continue
+            if link_hold:
+                link_hold = False
+                if not goal_reached.is_set():
+                    publish_goal(x, y)
+                    goal_deadline = time.monotonic() + GOAL_TIMEOUT_S
+                log_task(
+                    "link_back",
+                    cycle=cycle_number,
+                    waypoint_id=index,
+                    x=x,
+                    y=y,
+                    fire=fire_state(control_file),
+                    soc=battery_soc(),
+                    message="网络已恢复，继续原路径",
+                )
+                write_status(
+                    status_file,
+                    phase=phase,
+                    cycle=cycle_number,
+                    index=index,
+                    total=total,
+                    x=x,
+                    y=y,
+                    message="网络已恢复，继续原路径",
+                )
             if paused:
                 if battery_low():
                     return "battery"
@@ -400,6 +555,42 @@ def run_patrol(
             if allow_pause and stop_requested():
                 stop_movement.broadcast(None, Bool(data=True))
                 return "stop"
+            if path_waiting():
+                if not waiting_for_obstacle:
+                    waiting_for_obstacle = True
+                    log_task(
+                        "path_blocked",
+                        cycle=cycle_number,
+                        waypoint_id=index,
+                        x=x,
+                        y=y,
+                        fire=fire_state(control_file),
+                        soc=battery_soc(),
+                        message="路径上有障碍，已停车，等障碍离开原路径后继续",
+                    )
+                    write_status(
+                        status_file,
+                        phase=phase,
+                        cycle=cycle_number,
+                        index=index,
+                        total=total,
+                        x=x,
+                        y=y,
+                        message="路径上有障碍，已停车等待",
+                    )
+                goal_deadline = time.monotonic() + GOAL_TIMEOUT_S
+            elif waiting_for_obstacle:
+                waiting_for_obstacle = False
+                log_task(
+                    "path_clear",
+                    cycle=cycle_number,
+                    waypoint_id=index,
+                    x=x,
+                    y=y,
+                    fire=fire_state(control_file),
+                    soc=battery_soc(),
+                    message="障碍已离开原路径，继续前往",
+                )
             if not paused and time.monotonic() >= goal_deadline:
                 return "timeout"
             # The planner drops a goal for good after "No path found"; the
@@ -429,6 +620,17 @@ def run_patrol(
                         total=len(waypoints),
                         message="Patrol paused for fire alarm; waiting for operator confirmation",
                     )
+                time.sleep(0.1)
+                continue
+            if console_link_down():
+                write_status(
+                    status_file,
+                    phase="paused_link",
+                    cycle=cycle_number,
+                    index=index,
+                    total=len(waypoints),
+                    message="与上位机失联，停留计时已暂停",
+                )
                 time.sleep(0.1)
                 continue
             paused = False
@@ -697,6 +899,7 @@ def run_patrol(
                     message=f"Reached point {i}; inspection dwell",
                 )
                 print(f"  reached ({x}, {y}); dwell {dwell_s:g}s", flush=True)
+                image = capture_waypoint_photo(control_file, cycle, i)
                 log_task(
                     "reached",
                     cycle=cycle,
@@ -706,6 +909,7 @@ def run_patrol(
                     dwell_s=dwell_s,
                     fire=fire_state(control_file),
                     soc=battery_soc(),
+                    image=image,
                 )
                 if dwell_s > 0 and not wait_dwell(dwell_s, cycle, i):
                     stop_reason = "battery" if battery_low() else "stopped"

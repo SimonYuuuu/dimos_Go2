@@ -13,6 +13,7 @@ robot_data/
 logs/*.log
 logs/*.jsonl
 logs/*.json
+patrol_image/
 remote_client/data/
 robot_data/*.stdout
 robot_data/*.log
