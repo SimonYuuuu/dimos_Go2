@@ -273,13 +273,14 @@ const PHASES={
   localized:['定位已锁定','wait'],awaiting_pose_confirm:['等待确认位姿 · 核对后点「确认位姿并开始行走」','wait'],waiting_for_start:['等待确认位姿 · 核对后点「确认位姿并开始行走」','wait'],
   waiting_for_costmap:['等待代价地图','wait'],scheduled:['已预约 · 等待开始时刻','wait'],running:['巡检中','run'],navigating:['巡检中 · 前往巡检点','run'],
   dwell:['巡检中 · 在巡检点停留检查','run'],returning:['返回出发点','run'],waiting:['等待下一轮','wait'],paused_fire:['火情 / 异常暂停 · 原地等待人工确认','alarm'],
+  paused_link:['与上位机失联 · 已停车，网络恢复后沿原路径继续','alarm'],
   completed:['任务完成 · 已回到出发点','done'],stopped:['已停止','idle'],error:['出错','alarm']};
-const EVENTS={navigate:'前往',reached:'到达',duration_finish_round:'时长已到，走完本圈',battery_return:'电量低，返航',return_home:'返回出发点',finished:'任务结束'};
+const EVENTS={navigate:'前往',reached:'到达',duration_finish_round:'时长已到，走完本圈',battery_return:'电量低，返航',return_home:'返回出发点',finished:'任务结束',path_blocked:'障碍挡路，已停车',path_clear:'障碍离开，继续原路径',link_lost:'与上位机失联，已停车',link_back:'网络恢复，继续原路径'};
 const ACTIVE=['localizing','initializing','waiting_for_localization','localized','awaiting_pose_confirm','waiting_for_costmap','waiting_for_start','scheduled','running','navigating','dwell','returning','waiting','paused_fire'];
 const PAGE_TITLE=document.title;
 function clock(iso){const d=new Date(iso);return iso&&!isNaN(d)?d.toLocaleTimeString('zh-CN',{hour12:false}):''}
 function setPhase(text,kind,detail){$('phaseBox').className='phase '+kind;$('phaseBig').textContent=text;$('phaseDetail').textContent=detail||''}
-function offline(reason){const dropped=/unavailable|timed out|No route|unreachable|refused|Network/i.test(String(reason));setStatus($('linkStatus'),false,dropped?'与 Orin 的网络断了，页面停在断线前。狗上的任务还在跑，日志在 Orin 的 logs/ 里；网络恢复后会自动补到本机。':'上位机未连上 robot agent：'+reason,true);setPhase('未连上机器狗','alarm',dropped?'热点或网线中断。本页不再更新，下面的记录是断线前收到的最后内容。':'状态已停止更新，请检查网络和 Orin 上的 robot agent。')}
+function offline(reason){const dropped=/unavailable|timed out|No route|unreachable|refused|Network/i.test(String(reason));setStatus($('linkStatus'),false,dropped?'与 Orin 的网络断了。狗会在约 8 秒内停车；本页重新连上后，狗沿原路径继续。':'上位机未连上 robot agent：'+reason,true);setPhase('未连上机器狗','alarm',dropped?'热点或网线中断。下面是断线前收到的最后内容，网络恢复后会自动补日志。':'状态已停止更新，请检查网络和 Orin 上的 robot agent。')}
 async function pollStatus(){
   try{
     const response=await fetch('/api/status');const state=await response.json();
@@ -287,8 +288,8 @@ async function pollStatus(){
     const robot=state.robot||{},conn=state.connectivity||{},mapping=state.mapping||{},p=state.patrol||{};
     const hostLink=conn.orin_host_link?`Orin 链路 ${conn.orin_host_link.iface}/${conn.orin_host_link.ip}`:(conn.orin_dog_lan?`Orin 狗内网 ${conn.orin_dog_lan.ip}`:'');
     const lidar=conn.lidar_reachable===true?'LiDAR 可达':'';
-    const clock=state.clock||{},skew=clock.epoch?Math.round(Date.now()/1000-clock.epoch):null;
-    const clockText=skew==null?'':`时钟差 ${skew}s${clock.timezone&&clock.timezone!=='Asia/Shanghai'?' · 时区 '+clock.timezone:''}${state.clock_sync&&state.clock_sync.result&&state.clock_sync.result.ok===false?' · 对时失败，需在 Orin 执行 sudo ./scripts/orin_timesync.sh install':''}`;
+    const boardClock=state.clock||{},skew=boardClock.epoch?Math.round(Date.now()/1000-boardClock.epoch):null;
+    const clockText=skew==null?'':`时钟差 ${skew}s${boardClock.timezone&&boardClock.timezone!=='Asia/Shanghai'?' · 时区 '+boardClock.timezone:''}${state.clock_sync&&state.clock_sync.result&&state.clock_sync.result.ok===false?' · 对时失败，需在 Orin 执行 sudo ./scripts/orin_timesync.sh install':''}`;
     setStatus($('linkStatus'),true,['已连接 Orin',hostLink,`狗 ${robot.robot_ip||''} ${conn.robot_reachable?'可达':'不可达'}`,lidar,conn.command_center?'可视化已启动':'可视化未启动',clockText].filter(Boolean).join(' · '),conn.robot_reachable===false||(skew!=null&&Math.abs(skew)>=5));
     renderWifi(state.wifi||{});
 

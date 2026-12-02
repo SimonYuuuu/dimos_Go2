@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -148,6 +149,152 @@ class PatrolCycleTests(unittest.TestCase):
             status = json.loads(status_path.read_text())
         self.assertEqual(goals, [(0.0, 0.0), (0.0, 0.0)])
         self.assertIn("5%", status["message"])
+
+    def test_waypoint_photo_is_named_with_time_and_fire_and_logged(self):
+        class FakeImage:
+            def save(self, path):
+                Path(path).write_bytes(b"jpg")
+                return True
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            images = root / "patrol_image" / "patrol-test"
+            log = root / "task.jsonl"
+            control = root / "control.json"
+            status_path = root / "status.json"
+            control.write_text(json.dumps({"paused": False, "stop_requested": False, "fire_state": "Safe"}))
+            patrol._camera_frame["msg"] = FakeImage()
+            patrol._camera_frame["at"] = time.monotonic()
+            try:
+                FakeTransport.instances = {}
+                FakeTransport.goals = []
+                FakeTransport.costmap_available = True
+                FakeTransport.n = 0
+                env = {"PATROL_IMAGE_DIR": str(images), "PATROL_TASK_LOG": str(log)}
+                with patch.dict(os.environ, env), patch.object(
+                    patrol, "make_transport", FakeTransport
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    patrol.run_patrol(
+                        [(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)],
+                        (0.0, 0.0),
+                        5.0,
+                        0.0,
+                        status_path,
+                        None,
+                        control,
+                        False,
+                    )
+                names = sorted(path.name for path in images.glob("*.jpg"))
+                reached = [
+                    json.loads(line)
+                    for line in log.read_text(encoding="utf-8").splitlines()
+                    if json.loads(line)["event"] == "reached"
+                ]
+            finally:
+                patrol._camera_frame["msg"] = None
+        self.assertEqual(len(names), 2)
+        self.assertTrue(all(name.endswith("_wp1_Safe.jpg") or name.endswith("_wp2_Safe.jpg") for name in names))
+        self.assertEqual(sorted(row["image"] for row in reached), names)
+
+    def test_link_loss_stops_then_continues_the_same_goal(self):
+        class HoldTransport(FakeTransport):
+            hold = True
+
+            def broadcast(self, _channel, message):
+                if self.topic != "goal_request":
+                    return
+                FakeTransport.n += 1
+                position = message.position
+                FakeTransport.goals.append((round(float(position.x), 2), round(float(position.y), 2)))
+                if HoldTransport.hold:
+                    return
+                for callback in FakeTransport.instances["goal_reached"].callbacks:
+                    callback(Bool(data=True))
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            beat = root / "heartbeat.json"
+            log = root / "task.jsonl"
+            beat.write_text(json.dumps({"t": time.time()}))
+            control = root / "control.json"
+            status_path = root / "status.json"
+            control.write_text(json.dumps({"paused": False, "stop_requested": False}))
+            patrol._link_seen = False
+            HoldTransport.hold = True
+            started = time.monotonic()
+
+            def drop_then_restore():
+                for _ in range(80):
+                    if FakeTransport.n >= 1:
+                        break
+                    time.sleep(0.05)
+                beat.write_text(json.dumps({"t": time.time() - 30}))
+                time.sleep(0.3)
+                beat.write_text(json.dumps({"t": time.time()}))
+                time.sleep(0.25)
+                HoldTransport.hold = False
+                reached = FakeTransport.instances.get("goal_reached")
+                if reached is not None:
+                    for callback in reached.callbacks:
+                        callback(Bool(data=True))
+
+            try:
+                FakeTransport.instances = {}
+                FakeTransport.goals = []
+                FakeTransport.costmap_available = True
+                FakeTransport.n = 0
+                threading.Thread(target=drop_then_restore, daemon=True).start()
+                env = {
+                    "PATROL_CONSOLE_HEARTBEAT": str(beat),
+                    "PATROL_TASK_LOG": str(log),
+                }
+                with patch.dict(os.environ, env), patch.object(
+                    patrol, "make_transport", HoldTransport
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    patrol.run_patrol(
+                        [(1.0, 0.0, 0.0)],
+                        (0.0, 0.0),
+                        5.0,
+                        0.0,
+                        status_path,
+                        None,
+                        control,
+                        False,
+                    )
+                events = [json.loads(line)["event"] for line in log.read_text(encoding="utf-8").splitlines()]
+                phase = json.loads(status_path.read_text())["phase"]
+            finally:
+                patrol._link_seen = False
+                HoldTransport.hold = False
+        self.assertGreaterEqual(time.monotonic() - started, 0.5)
+        self.assertIn("link_lost", events)
+        self.assertIn("link_back", events)
+        self.assertEqual(phase, "completed")
+
+    def test_stale_heartbeat_before_any_contact_does_not_stop_patrol(self):
+        patrol._link_seen = False
+        with tempfile.TemporaryDirectory() as temp:
+            beat = Path(temp) / "heartbeat.json"
+            beat.write_text(json.dumps({"t": time.time() - 100}))
+            with patch.dict(os.environ, {"PATROL_CONSOLE_HEARTBEAT": str(beat)}):
+                self.assertFalse(patrol.console_link_down())
+            beat.write_text(json.dumps({"t": time.time()}))
+            with patch.dict(os.environ, {"PATROL_CONSOLE_HEARTBEAT": str(beat)}):
+                self.assertFalse(patrol.console_link_down())
+            beat.write_text(json.dumps({"t": time.time() - 30}))
+            with patch.dict(os.environ, {"PATROL_CONSOLE_HEARTBEAT": str(beat)}):
+                self.assertTrue(patrol.console_link_down())
+        patrol._link_seen = False
+
+    def test_path_wait_file_reports_a_fresh_stop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            wait = Path(temp) / "path-wait.json"
+            wait.write_text(json.dumps({"waiting": True, "t": time.time()}))
+            with patch.dict(os.environ, {"PATROL_PATH_WAIT_FILE": str(wait)}):
+                self.assertTrue(patrol.path_waiting())
+            wait.write_text(json.dumps({"waiting": True, "t": time.time() - 10}))
+            with patch.dict(os.environ, {"PATROL_PATH_WAIT_FILE": str(wait)}):
+                self.assertFalse(patrol.path_waiting())
 
 
 if __name__ == "__main__":

@@ -63,7 +63,22 @@ if [[ -z "${PATROL_TASK_LOG:-}" ]]; then
   mkdir -p "$ROOT/../logs"
   export PATROL_TASK_LOG="$ROOT/../logs/patrol-$(date -u +%Y%m%d-%H%M%S)-${_route_stem}.jsonl"
 fi
+# One folder per task, named like the task log (start time + route).
+if [[ -z "${PATROL_IMAGE_DIR:-}" ]]; then
+  _task_stem="$(basename "${PATROL_TASK_LOG}" .jsonl)"
+  export PATROL_IMAGE_DIR="$ROOT/../patrol_image/${_task_stem}"
+fi
+mkdir -p "$PATROL_IMAGE_DIR"
+# Planner writes this while stopped on a blocked path. Patrol reads it so the
+# point is not skipped while the dog is waiting for the obstacle to leave.
+export PATROL_PATH_WAIT_FILE="${PATROL_PATH_WAIT_FILE:-$ROOT/../robot_data/path-wait.json}"
+# The agent refreshes this while the console is polling. Patrol stops if it goes stale.
+export PATROL_CONSOLE_HEARTBEAT="${PATROL_CONSOLE_HEARTBEAT:-$ROOT/../robot_data/console-heartbeat.json}"
 CONTROL_FILE="${PATROL_CONTROL_FILE:-$ROOT/maps/patrol-control.json}"
+export PATROL_CONTROL_FILE="$CONTROL_FILE"
+# Costmap obstacle check. The live lidar brake looks a little farther (1.8 m)
+# so the dog is still more than 0.7 m away when it finishes stopping.
+export DIMOS_PATH_LOOKAHEAD_M="${DIMOS_PATH_LOOKAHEAD_M:-1.6}"
 LOG_FILE="${PATROL_DIMOS_LOG_FILE:-$ROOT/logs/patrol-dimos.log}"
 # 1 = keep DimOS/CC/Rerun up for pose checks; do not start waypoint navigation.
 LOCALIZE_ONLY="${PATROL_LOCALIZE_ONLY:-0}"
@@ -353,6 +368,9 @@ for _nav_patch in \
   apply_nav_planner_survive_patch.py \
   apply_reloc_recover_patch.py \
   apply_nav_smooth_patch.py \
+  apply_nav_wait_obstacle_patch.py \
+  apply_nav_stop_distance_patch.py \
+  apply_remote_stop_patch.py \
   apply_reloc_track_dog_bound_patch.py \
   apply_reloc_yaw_budget_patch.py \
   apply_reloc_slow_correct_patch.py \
