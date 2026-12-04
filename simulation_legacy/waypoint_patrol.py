@@ -32,6 +32,8 @@ from dimos_lcm.std_msgs import Bool
 GOAL_TIMEOUT_S = 60.0
 GOAL_RESEND_S = 3.0
 GOAL_FREEZE_M = 1.5
+SCHEDULE_SETTLE_S = 2.0
+SCHEDULE_STAND_TIMEOUT_S = 25.0
 
 
 def dog_on_map() -> tuple[float, float] | None:
@@ -278,6 +280,70 @@ def read_control(control_file: Path | None) -> dict[str, object]:
         return {}
 
 
+def posture_file() -> Path | None:
+    raw = os.environ.get("PATROL_POSTURE_FILE", "").strip()
+    return Path(raw) if raw else None
+
+
+def write_posture(payload: dict[str, object]) -> None:
+    path = posture_file()
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload), encoding="utf-8")
+    temporary.replace(path)
+
+
+def read_posture() -> dict[str, object]:
+    path = posture_file()
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def rise_for_schedule(status_file: Path | None, control_file: Path | None) -> bool:
+    """Stand, wait until the body is ready, then settle before any goal is sent."""
+    write_status(status_file, phase="scheduled", message="预约时刻到了，正在站起来")
+    print("Scheduled time reached; standing up before the patrol.", flush=True)
+    write_posture({"request": "up"})
+    deadline = time.monotonic() + SCHEDULE_STAND_TIMEOUT_S
+    ready = False
+    while time.monotonic() < deadline:
+        if read_control(control_file).get("stop_requested"):
+            write_status(status_file, phase="stopped", message="Scheduled patrol cancelled before start")
+            return False
+        pose = read_posture()
+        if pose.get("request") == "up" and "ready" in pose:
+            ready = bool(pose.get("ready"))
+            break
+        time.sleep(0.2)
+    if not ready:
+        write_status(
+            status_file,
+            phase="error",
+            message="到点没能站稳，巡检没有开始",
+        )
+        print("Stand up did not finish; patrol goals were not sent.", flush=True)
+        return False
+    write_status(
+        status_file,
+        phase="scheduled",
+        message=f"已站稳，{SCHEDULE_SETTLE_S:.0f} 秒后开始巡检",
+    )
+    settle_until = time.monotonic() + SCHEDULE_SETTLE_S
+    while time.monotonic() < settle_until:
+        if read_control(control_file).get("stop_requested"):
+            write_status(status_file, phase="stopped", message="Scheduled patrol cancelled before start")
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def wait_until(
     start_at: str | None,
     auto: bool,
@@ -293,6 +359,10 @@ def wait_until(
     target = datetime.combine(now.date(), scheduled)
     if target <= now:
         target += timedelta(days=1)
+    lying = posture_file() is not None
+    if lying:
+        write_posture({"request": "down"})
+        print(f"Pose confirmed. Lying down until the scheduled start at {start_at}.", flush=True)
     while True:
         control = read_control(control_file)
         if control.get("stop_requested"):
@@ -304,10 +374,16 @@ def wait_until(
             time.sleep(0.1)
             continue
         if now >= target:
-            return True
+            if not lying:
+                return True
+            return rise_for_schedule(status_file, control_file)
         remaining = int((target - now).total_seconds())
-        write_status(status_file, phase="scheduled", message=f"Scheduled start in {remaining}s")
-        print(f"Scheduled patrol begins in {remaining}s", end="\r", flush=True)
+        if lying:
+            message = f"已确认位姿，狗趴着等待。距离开始还有 {remaining} 秒"
+        else:
+            message = f"Scheduled start in {remaining}s"
+        write_status(status_file, phase="scheduled", message=message)
+        print(message, end="\r", flush=True)
         time.sleep(min(max(remaining, 1), 0.25))
 
 
@@ -771,25 +847,23 @@ def run_patrol(
         if navigation_ready:
             deadline = time.monotonic() + max_duration_s if max_duration_s else None
 
-        if stop_reason == "completed" and return_to_start is not None:
-            result = navigate(*return_to_start, "initializing", 0, 0, len(waypoints))
-            if result == "reached":
-                home_reached = True
-                write_status(
-                    status_file,
-                    phase="running",
-                    cycle=0,
-                    index=0,
-                    total=len(waypoints),
-                    message="At route departure point; beginning patrol",
-                )
-            elif result == "battery":
-                stop_reason = "battery"
-            elif result == "timeout":
-                failure = "Could not reach route departure point"
-                stop_reason = "error"
-            else:
-                stop_reason = "stopped"
+        # Pose confirm already places the dog on the departure/home point. Do not
+        # spend a first navigation goal walking "current → start"; go straight to
+        # waypoint 1. return_to_start is still used as the final return home.
+        if stop_reason == "completed":
+            home_reached = True
+            write_status(
+                status_file,
+                phase="running",
+                cycle=0,
+                index=0,
+                total=len(waypoints),
+                message="Pose confirmed at departure/home; navigating to first waypoint",
+            )
+            print(
+                "Skipping navigate-to-departure; treating current pose as return_to_start",
+                flush=True,
+            )
 
         while True:
             if stop_reason != "completed":
@@ -995,7 +1069,8 @@ if __name__ == "__main__":
     if repeat_enabled and not max_duration_s:
         parser.error("continuous repeat requires a finite max_duration_s")
     write_status(args.status_file, phase="waiting_for_start", message="Localization accepted; applying route schedule")
-    wait_until(start_at, args.auto, args.status_file, args.control_file)
+    if not wait_until(start_at, args.auto, args.status_file, args.control_file):
+        raise SystemExit(0)
     run_patrol(
         waypoints,
         return_to_start,

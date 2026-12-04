@@ -51,8 +51,11 @@ def check_field_tracker(lidar: Path, source: Path) -> list[str]:
         encoding="utf-8"
     ):
         return [f"{installed} differs from {source}"]
-    if "DIMOS_RELOC_FIELD_TRACK_V1" not in (lidar / "module.py").read_text(encoding="utf-8"):
+    module_text = (lidar / "module.py").read_text(encoding="utf-8")
+    if "DIMOS_RELOC_FIELD_TRACK_V1" not in module_text:
         return ["module.py does not call the wall tracker (DIMOS_RELOC_FIELD_TRACK_V1)"]
+    if "DIMOS_RELOC_POSTURE_HOLD_V1" not in module_text:
+        return ["module.py does not freeze localization while the dog is lying down"]
 
     import numpy as np
 
@@ -112,6 +115,14 @@ def main() -> int:
     )
     lidar = site / "dimos/mapping/relocalization/lidar"
     problems = check_config_fields(lidar / "relocalize.py")
+    for name in (
+        "dimos/robot/unitree/connection.py",
+        "dimos/robot/unitree/go2/connection.py",
+    ):
+        path = site / name
+        body = path.read_text(encoding="utf-8") if path.is_file() else ""
+        if "DIMOS_POSTURE_WAIT_V1" not in body:
+            problems.append(f"{name} cannot lie down and stand up for a scheduled wait")
     try:
         problems += check_field_tracker(lidar, Path(__file__).with_name("reloc_field_track.py"))
     except Exception as exc:

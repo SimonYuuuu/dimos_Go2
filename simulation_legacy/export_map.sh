@@ -12,7 +12,45 @@ fi
 # shellcheck disable=SC1091
 source "$ROOT/dimos_cli.sh"
 dimos_aarch64_preload
-DIMOS="$ROOT/.venv/bin/dimos"
+# Prefer pysqlite3 (SQLite >= 3.45 jsonb) for map.db. System sitecustomize
+# shadows venv sitecustomize; PYTHONPATH shim + venv .pth both inject before DimOS.
+SHIM="$ROOT/.pysqlite3_shim"
+mkdir -p "$SHIM"
+if [[ ! -f "$SHIM/sitecustomize.py" ]]; then
+  cat >"$SHIM/sitecustomize.py" <<'PY'
+try:
+    import pysqlite3 as _pysqlite3
+    import sys
+    sys.modules["sqlite3"] = _pysqlite3
+    sys.modules["sqlite3.dbapi2"] = _pysqlite3.dbapi2
+except ImportError:
+    pass
+PY
+fi
+# Drop ROS PYTHONPATH (can shadow packages); keep only the pysqlite3 shim.
+export PYTHONPATH="$SHIM"
+SQLITE_HOOK_INFO="$("$ROOT/.venv/bin/python" -c 'import sqlite3; c=sqlite3.connect(":memory:"); c.execute("select jsonb(?)", ("{}",)); print(sqlite3.sqlite_version)' 2>/dev/null || true)"
+if [[ -z "$SQLITE_HOOK_INFO" ]]; then
+  echo "pysqlite3 jsonb hook failed (need pysqlite3-binary in .venv for map.db)." >&2
+  exit 2
+fi
+echo "sqlite3 hook: ${SQLITE_HOOK_INFO} (pysqlite3)"
+# Full `dimos` CLI currently hits a typer issubclass error on this host; map_app works.
+# Always re-bind sqlite3 to pysqlite3 before importing DimOS.
+dimos_map() {
+  # Usage: dimos_map global DATASET [flags...]
+  "$ROOT/.venv/bin/python" - "$@" <<'PY'
+import pysqlite3
+import sys
+
+sys.modules["sqlite3"] = pysqlite3
+sys.modules["sqlite3.dbapi2"] = pysqlite3.dbapi2
+from dimos.cli.commands.map import map_app
+
+sys.argv = ["map", *sys.argv[1:]]
+raise SystemExit(map_app())
+PY
+}
 DB="${1:?Usage: export_map.sh RECORDING.db OUTPUT.pc2.lcm}"
 OUT="${2:?Usage: export_map.sh RECORDING.db OUTPUT.pc2.lcm}"
 
@@ -65,28 +103,38 @@ fi
 # Open3D on Jetson needs libgomp preload (dimos_aarch64_preload above). Do not call bare `dimos`.
 echo "Exporting localization cloud and planning graph (voxel=${VOXEL}, pgo-tol=${PGO_TOL}, device=${DEVICE}, extras=${EXTRA_MAP_ARGS[*]:-none})..."
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+SITE="$("$ROOT/.venv/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+"$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_radius_patch.py" "$SITE"
+"$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_submap_patch.py" "$SITE"
+"$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_icp_patch.py" "$SITE"
+"$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_spread_patch.py" "$SITE"
+"$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_skip_kf_patch.py" "$SITE"
+# Dense-ends last so earlier loop patches cannot overwrite corridor share / omit.
+"$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_dense_ends_patch.py" "$SITE"
+"$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_map_skip_ts_patch.py" "$SITE"
 "$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_map_skip_raw_patch.py" >&2 || true
-MAP_ARGS=(--no-gui --device "$DEVICE" --voxel "$VOXEL" --pgo-tol "$PGO_TOL")
-if [[ "${DIMOS_MAP_SERIAL:-0}" == "1" ]]; then
-  "$DIMOS" map global "$DB" --pgo --export --export-pc2 "${MAP_ARGS[@]}" \
-    "${EXTRA_MAP_ARGS[@]}" \
-    --out "$RRD"
-else
-  # The cloud (.pc2.lcm) and the pose graph (.map.db) do not depend on each other: two processes.
-  # The raw preview map is not needed by either (.rrd is only a preview).
-  export DIMOS_MAP_SKIP_RAW="${DIMOS_MAP_SKIP_RAW:-1}"
-  GRAPH_RRD="$(mktemp --suffix=.rrd)"
-  "$DIMOS" map global "$DB" --export "${MAP_ARGS[@]}" --out "$GRAPH_RRD" \
-    > >(sed -u 's/^/[map.db] /') 2>&1 &
-  GRAPH_PID=$!
-  rc=0
-  "$DIMOS" map global "$DB" --pgo --export-pc2 "${MAP_ARGS[@]}" \
-    "${EXTRA_MAP_ARGS[@]}" \
-    --out "$RRD" || rc=$?
-  wait "$GRAPH_PID" || rc=$?
-  rm -f "$GRAPH_RRD"
-  [[ "$rc" -eq 0 ]] || exit "$rc"
+"$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_export_shared_graph_patch.py" "$SITE/dimos/mapping/cli/map.py"
+# Optional: skip a keyframe stretch (no loop ICP; drop that lidar from the cloud).
+if [[ -n "${DIMOS_SKIP_KF_LO:-}" && -n "${DIMOS_SKIP_KF_HI:-}" ]]; then
+  SKIP_EVAL="$("$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/kf_skip_window.py" "$DB" \
+    "$DIMOS_SKIP_KF_LO" "$DIMOS_SKIP_KF_HI")"
+  eval "$SKIP_EVAL"
+  : "${DIMOS_SKIP_TS_LO:?kf_skip_window did not set DIMOS_SKIP_TS_LO}"
+  : "${DIMOS_SKIP_TS_HI:?kf_skip_window did not set DIMOS_SKIP_TS_HI}"
+  echo "Skipping keyframes [${DIMOS_SKIP_KF_LO}, ${DIMOS_SKIP_KF_HI}) ts=[${DIMOS_SKIP_TS_LO}, ${DIMOS_SKIP_TS_HI})"
+  export DIMOS_SKIP_KF_LO DIMOS_SKIP_KF_HI DIMOS_SKIP_TS_LO DIMOS_SKIP_TS_HI
 fi
+MAP_ARGS=(--no-gui --device "$DEVICE" --voxel "$VOXEL" --pgo-tol "$PGO_TOL")
+# Shared-graph map.db needs the offline PoseGraph from --pgo, so always run
+# --pgo --export --export-pc2 together (parallel --export without --pgo cannot).
+export DIMOS_MAP_SKIP_RAW="${DIMOS_MAP_SKIP_RAW:-1}"
+# Keep all flags on one argv list so an empty EXTRA_MAP_ARGS cannot break the line.
+MAP_CMD=(global "$DB" --pgo --export --export-pc2 "${MAP_ARGS[@]}")
+if ((${#EXTRA_MAP_ARGS[@]})); then
+  MAP_CMD+=("${EXTRA_MAP_ARGS[@]}")
+fi
+MAP_CMD+=(--out "$RRD")
+dimos_map "${MAP_CMD[@]}"
 
 SOURCE="$ROOT/${STEM}.pc2.lcm"
 if [[ -f "$SOURCE" && "$SOURCE" != "$OUT" ]]; then

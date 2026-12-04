@@ -61,6 +61,22 @@ for p in apply_teleop_hold_patch.py apply_cc_keyboard_patch.py; do
     "$SIM/.venv/bin/python" "$SCRIPTS/$p" >&2 || echo "WARN: $p failed; keyboard keeps stock behaviour." >&2
   fi
 done
+if [[ -f "$SCRIPTS/apply_loop_radius_patch.py" ]]; then
+  "$SIM/.venv/bin/python" "$SCRIPTS/apply_loop_radius_patch.py" "$SITE" >&2 || true
+fi
+if [[ -f "$SCRIPTS/apply_loop_submap_patch.py" ]]; then
+  "$SIM/.venv/bin/python" "$SCRIPTS/apply_loop_submap_patch.py" "$SITE" >&2 || true
+fi
+if [[ -f "$SCRIPTS/apply_loop_icp_patch.py" ]]; then
+  "$SIM/.venv/bin/python" "$SCRIPTS/apply_loop_icp_patch.py" "$SITE" >&2 || true
+fi
+if [[ -f "$SCRIPTS/apply_loop_spread_patch.py" ]]; then
+  "$SIM/.venv/bin/python" "$SCRIPTS/apply_loop_spread_patch.py" "$SITE" >&2 || true
+fi
+if [[ -f "$SCRIPTS/apply_map_start_zero_patch.py" ]]; then
+  "$SIM/.venv/bin/python" "$SCRIPTS/apply_map_start_zero_patch.py" "$SITE" >&2 || true
+fi
+export DIMOS_MAP_START_ZERO="${DIMOS_MAP_START_ZERO:-1}"
 export DIMOS_MOVE_HOLD_S="${DIMOS_MOVE_HOLD_S:-0.6}"
 # MCF Move only walks properly in the FreeWalk FSM (BalanceStand stays at gait 0).
 export DIMOS_FREEWALK="${DIMOS_FREEWALK:-1}"

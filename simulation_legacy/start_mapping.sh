@@ -76,6 +76,22 @@ export PATROL_SPEED_FILE="$SPEED_FILE"
 # stand fully before the gait switch, and log commanded vs actual velocity/gait every 5 s.
 [[ -f "$REPO_ROOT/scripts/apply_teleop_hold_patch.py" ]] &&
   "$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_teleop_hold_patch.py" >&2 || true
+[[ -f "$REPO_ROOT/scripts/apply_loop_radius_patch.py" ]] &&
+  "$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_radius_patch.py" \
+    "$SITE" >&2 || true
+[[ -f "$REPO_ROOT/scripts/apply_loop_submap_patch.py" ]] &&
+  "$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_submap_patch.py" \
+    "$SITE" >&2 || true
+[[ -f "$REPO_ROOT/scripts/apply_loop_icp_patch.py" ]] &&
+  "$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_icp_patch.py" \
+    "$SITE" >&2 || true
+[[ -f "$REPO_ROOT/scripts/apply_loop_spread_patch.py" ]] &&
+  "$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_loop_spread_patch.py" \
+    "$SITE" >&2 || true
+[[ -f "$REPO_ROOT/scripts/apply_map_start_zero_patch.py" ]] &&
+  "$ROOT/.venv/bin/python" "$REPO_ROOT/scripts/apply_map_start_zero_patch.py" \
+    "$SITE" >&2 || true
+export DIMOS_MAP_START_ZERO="${DIMOS_MAP_START_ZERO:-1}"
 export DIMOS_MOVE_HOLD_S="${DIMOS_MOVE_HOLD_S:-0.6}"
 # MCF Move is served by the FreeWalk FSM; BalanceStand leaves the dog at gait 0 (set 0 to disable).
 export DIMOS_FREEWALK="${DIMOS_FREEWALK:-1}"
