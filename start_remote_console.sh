@@ -9,7 +9,7 @@ source "$ROOT/scripts/link_profile.sh"
 dimos_parse_link_args "$@"
 if [[ ${#DIMOS_PASSTHROUGH_ARGS[@]} -gt 0 ]]; then
   echo "Unexpected arguments: ${DIMOS_PASSTHROUGH_ARGS[*]}" >&2
-  echo "Usage: ./start_remote_console.sh [--link wire|guest|dog_ap]" >&2
+  echo "Usage: ./start_remote_console.sh [--link wire|iphone|xiaomi|guest|dog_ap]" >&2
   exit 2
 fi
 
@@ -124,7 +124,7 @@ export ROBOT_RERUN_WEB_ORIGIN="http://127.0.0.1:${LOCAL_RERUN_WEB_PORT}"
 export ROBOT_RERUN_URL="http://127.0.0.1:${REMOTE_CONSOLE_PORT}/rerun-viewer/?url=rerun%2Bhttp%3A%2F%2F127.0.0.1%3A${LOCAL_RERUN_GRPC_PORT}%2Fproxy"
 echo "Rerun: console cache proxy → ${ROBOT_RERUN_URL}"
 echo "      First load caches re_viewer_bg.wasm under remote_client/data/rerun_web_cache/."
-if [[ "${LINK_PROFILE}" == "iphone" || "${LINK_PROFILE}" == "guest" || "${LINK_PROFILE}" == "dog_ap" ]]; then
+if [[ "${LINK_PROFILE}" == "iphone" || "${LINK_PROFILE}" == "xiaomi" || "${LINK_PROFILE}" == "guest" || "${LINK_PROFILE}" == "dog_ap" ]]; then
   echo "      Wireless: streams follow the link bandwidth (no fixed rate cap unless DIMOS_RERUN_LITE=1)."
 fi
 

@@ -20,8 +20,11 @@ unset _POSE_FROM_CALLER
 # Yaw stays inside the refine window so a second heading cannot lock.
 # Gates of the 10:00 Nov 20 lock that sat on the costmap. Yaw matches the ±20°
 # seeds; a 12° gate rejected the stable fine-yaw answer at -15°.
-export DIMOS_RELOC_HINT_XY_M=0.70
-export DIMOS_RELOC_HINT_YAW_DEG=20
+# Early departure gate: keep modest so a bad typed pose cannot jump rooms, but
+# wide enough that a ~1 m parallel-wall snap near the start is not frozen forever
+# (field_track also bypasses the gate when at_pose is weak and an alternate peaks).
+export DIMOS_RELOC_HINT_XY_M="${DIMOS_RELOC_HINT_XY_M:-1.00}"
+export DIMOS_RELOC_HINT_YAW_DEG="${DIMOS_RELOC_HINT_YAW_DEG:-25}"
 export DIMOS_RELOC_SETTLE_N=3
 # 1: first lock is the typed initial pose (operator places the dog, then nudges
 # in the console). 0: lidar match against the loaded map.
@@ -33,9 +36,10 @@ rm -rf "$DIMOS_RELOC_RECORD_DIR.prev"
 if [[ -d "$DIMOS_RELOC_RECORD_DIR" ]]; then
   mv "$DIMOS_RELOC_RECORD_DIR" "$DIMOS_RELOC_RECORD_DIR.prev"
 fi
-# Loaded map stays off the Rerun view. The live cloud is matched against it
-# in the background; global map and costmap remain.
-export DIMOS_SHOW_LOADED_MAP=0
+# Show the localization prior (maps/*.pc2.lcm) in Rerun as world/loaded_map so
+# wall doubles vs the live scan are visible. Set DIMOS_SHOW_LOADED_MAP=0 to hide
+# it again if the viewer feels heavy.
+export DIMOS_SHOW_LOADED_MAP="${DIMOS_SHOW_LOADED_MAP:-1}"
 # shellcheck disable=SC1091
 source "$ROOT/dimos_cli.sh"
 DIMOS="$ROOT/.venv/bin/dimos"
@@ -74,6 +78,9 @@ mkdir -p "$PATROL_IMAGE_DIR"
 export PATROL_PATH_WAIT_FILE="${PATROL_PATH_WAIT_FILE:-$ROOT/../robot_data/path-wait.json}"
 # The agent refreshes this while the console is polling. Patrol stops if it goes stale.
 export PATROL_CONSOLE_HEARTBEAT="${PATROL_CONSOLE_HEARTBEAT:-$ROOT/../robot_data/console-heartbeat.json}"
+# Scheduled patrol: lie down after pose confirm, stand up again at the start time.
+# idle until the operator has confirmed the pose, so localization still happens standing.
+export PATROL_POSTURE_FILE="${PATROL_POSTURE_FILE:-$ROOT/../robot_data/patrol-posture.json}"
 CONTROL_FILE="${PATROL_CONTROL_FILE:-$ROOT/maps/patrol-control.json}"
 export PATROL_CONTROL_FILE="$CONTROL_FILE"
 # Costmap obstacle check. The live lidar brake looks a little farther (1.8 m)
@@ -228,11 +235,13 @@ stop_runtime() {
     DIMOS_PID=""
   fi
 }
+# Set by the WebRTC retry below so a specific failure is not replaced by the generic exit line.
+KEEP_STATUS=0
 cleanup() {
   local exit_code=$?
   trap - INT TERM EXIT
   stop_runtime
-  if [[ "$exit_code" != "0" ]]; then
+  if [[ "$exit_code" != "0" && "$KEEP_STATUS" != "1" ]]; then
     local phase="error"
     [[ "$exit_code" == "130" || "$exit_code" == "143" ]] && phase="stopped"
     printf '{"phase":"%s","message":"Patrol launcher exited","exit_code":%s}\n' "$phase" "$exit_code" > "$STATUS_FILE"
@@ -371,6 +380,8 @@ for _nav_patch in \
   apply_nav_wait_obstacle_patch.py \
   apply_nav_stop_distance_patch.py \
   apply_remote_stop_patch.py \
+  apply_posture_wait_patch.py \
+  apply_reloc_posture_hold_patch.py \
   apply_reloc_track_dog_bound_patch.py \
   apply_reloc_yaw_budget_patch.py \
   apply_reloc_slow_correct_patch.py \
@@ -403,33 +414,77 @@ if [[ -n "$RELOC_MODULE" && "$PATROL_BLUEPRINT" != *"relocalization"* ]]; then
   EXTRA_MODULES+=("$RELOC_MODULE")
 fi
 
-"$DIMOS" "${DIMOS_GLOBAL_ARGS[@]}" run \
-  "${DISABLE_ARGS[@]}" \
-  "$PATROL_BLUEPRINT" \
-  "${EXTRA_MODULES[@]}" \
-  "${DIMOS_VIEWER_ARGS[@]}" \
-  "${DIMOS_AES_ARGS[@]}" \
-  "${GO2_ARGS[@]}" \
-  "${PGO_ARGS[@]}" \
-  "${RELOCALIZATION_ARGS[@]}" >"$LOG_FILE" 2>&1 &
-DIMOS_PID=$!
-
-echo "Waiting for visualization ports. UI: http://127.0.0.1:7779/"
-viz_up=false
-for _ in {1..90}; do
-  if ! kill -0 "$DIMOS_PID" 2>/dev/null; then
-    tail -80 "$LOG_FILE" >&2
-    exit 1
+# The first WebRTC handshake after the dog powers on often stays in ICE
+# "checking" and times out at 15s. DimOS then exits before StandUp and before
+# Rerun, so the dog stays down and the host never gets a cloud. Dropping that
+# peer and connecting again is what succeeds; waiting longer on the same
+# attempt does not. Three attempts, 15s apart.
+release_failed_dimos() {
+  "$DIMOS" stop >/dev/null 2>&1 || true
+  if [[ -n "${DIMOS_PID:-}" ]]; then
+    if kill -0 "$DIMOS_PID" 2>/dev/null; then
+      kill -TERM "$DIMOS_PID" 2>/dev/null || true
+      sleep 2
+      kill -KILL "$DIMOS_PID" 2>/dev/null || true
+    fi
+    wait "$DIMOS_PID" 2>/dev/null || true
+    DIMOS_PID=""
   fi
-  if command -v ss >/dev/null 2>&1 && ss -ltnH | awk '{print $4}' | grep -Eq ':7779$'; then
-    viz_up=true
+}
+
+mkdir -p "$(dirname "$PATROL_POSTURE_FILE")"
+printf '%s\n' '{"request":"idle"}' > "$PATROL_POSTURE_FILE"
+
+WEBRTC_ATTEMPTS="${DIMOS_WEBRTC_ATTEMPTS:-3}"
+viz_up=false
+launch_error=""
+for attempt in $(seq 1 "$WEBRTC_ATTEMPTS"); do
+  echo "---- DimOS start attempt ${attempt}/${WEBRTC_ATTEMPTS} $(date '+%F %T') ----" >>"$LOG_FILE"
+  "$DIMOS" "${DIMOS_GLOBAL_ARGS[@]}" run \
+    "${DISABLE_ARGS[@]}" \
+    "$PATROL_BLUEPRINT" \
+    "${EXTRA_MODULES[@]}" \
+    "${DIMOS_VIEWER_ARGS[@]}" \
+    "${DIMOS_AES_ARGS[@]}" \
+    "${GO2_ARGS[@]}" \
+    "${PGO_ARGS[@]}" \
+    "${RELOCALIZATION_ARGS[@]}" >>"$LOG_FILE" 2>&1 &
+  DIMOS_PID=$!
+
+  echo "Waiting for visualization ports (attempt ${attempt}/${WEBRTC_ATTEMPTS}). UI: http://127.0.0.1:7779/"
+  for _ in {1..90}; do
+    if ! kill -0 "$DIMOS_PID" 2>/dev/null; then
+      break
+    fi
+    if command -v ss >/dev/null 2>&1 && ss -ltnH | awk '{print $4}' | grep -Eq ':7779$'; then
+      viz_up=true
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$viz_up" == true ]]; then
     break
   fi
-  sleep 1
+  if kill -0 "$DIMOS_PID" 2>/dev/null; then
+    launch_error="Command Center 端口 90 秒内没有打开，点云没有起来"
+    echo "Command Center port 7779 did not open within 90s. See $LOG_FILE" >&2
+    break
+  fi
+  if grep -q 'DataChannelTimeoutError' "$LOG_FILE" && [[ "$attempt" -lt "$WEBRTC_ATTEMPTS" ]]; then
+    echo "WebRTC data channel timed out (attempt ${attempt}/${WEBRTC_ATTEMPTS}). Retrying in 15s; the first handshake after power-on usually fails."
+    printf '{"phase":"localizing","message":"机器狗 WebRTC 第一次握手超时（刚开机常见），15 秒后自动重试 %s/%s。狗还没站起来。"}\n' \
+      "$((attempt + 1))" "$WEBRTC_ATTEMPTS" > "$STATUS_FILE"
+    release_failed_dimos
+    sleep 15
+    continue
+  fi
+  tail -40 "$LOG_FILE" >&2
+  launch_error="连不上机器狗的 WebRTC，狗没有站起来，点云也没有启动。等 20 秒再点一次启动。"
+  break
 done
 if [[ "$viz_up" != true ]]; then
-  echo "Command Center port 7779 did not open within 90s. See $LOG_FILE" >&2
-  printf '{"phase":"error","message":"Command Center failed to start"}\n' > "$STATUS_FILE"
+  printf '{"phase":"error","message":"%s"}\n' "${launch_error:-Command Center failed to start}" > "$STATUS_FILE"
+  KEEP_STATUS=1
   exit 1
 fi
 printf '{"phase":"localizing","message":"Command Center up; waiting for a valid localization match"}\n' > "$STATUS_FILE"

@@ -6,6 +6,11 @@
       "nm_name": "iphone-hotspot",
       "priority": 120
     },
+    "xiaomi13": {
+      "label": "Xiaomi 13 热点",
+      "nm_name": "xiaomi13",
+      "priority": 110
+    },
     "warehouse": {
       "label": "仓库工业 AP（后续切换）",
       "nm_name": "warehouse",

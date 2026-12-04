@@ -12,7 +12,7 @@ source "$ROOT/scripts/link_profile.sh"
 dimos_parse_link_args "$@"
 if [[ ${#DIMOS_PASSTHROUGH_ARGS[@]} -gt 0 ]]; then
   echo "Unexpected arguments: ${DIMOS_PASSTHROUGH_ARGS[*]}" >&2
-  echo "Usage: ./start_mapping_console.sh [--link wire|iphone|guest|dog_ap]" >&2
+  echo "Usage: ./start_mapping_console.sh [--link wire|iphone|xiaomi|guest|dog_ap]" >&2
   exit 2
 fi
 

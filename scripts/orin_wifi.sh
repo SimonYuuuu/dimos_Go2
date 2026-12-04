@@ -62,6 +62,10 @@ if cmd == "preferred":
     print(preferred)
 elif cmd == "ids":
     print("\n".join(profiles.keys()))
+elif cmd == "ranked":
+    rows = [(int((meta or {}).get("priority") or 0), pid) for pid, meta in profiles.items()]
+    for pri, pid in sorted(rows, reverse=True):
+        print(f"{pri} {pid}")
 elif cmd == "nm":
     pid = sys.argv[3]
     p = profiles.get(pid) or {}
@@ -184,16 +188,36 @@ apply_priorities() {
       echo "skip missing NM connection: $nm ($pid)"
       continue
     fi
-    if [[ "$pid" == "$preferred" ]]; then
-      pri="$(read_config priority "$pid")"
-    else
-      pri=10
-    fi
+    pri="$(read_config priority "$pid")"
+    [[ -n "$pri" ]] || pri=10
     run_nmcli connection modify "$nm" \
       connection.autoconnect yes \
       connection.autoconnect-priority "$pri" >/dev/null
-    echo "priority $nm -> $pri"
+    echo "priority $nm -> $pri (preferred=$preferred)"
   done
+}
+
+connect_visible_fallback() {
+  local preferred="$1" pri pid nm ssid active seen
+  active="$("$NMCLI" -t -f NAME connection show --active 2>/dev/null || true)"
+  seen="$("$NMCLI" -t -f SSID device wifi list 2>/dev/null || true)"
+  while read -r pri pid; do
+    [[ "$pid" == "$preferred" ]] && continue
+    nm="$(read_config nm "$pid")"
+    [[ -n "$nm" ]] || continue
+    ssid="$("$NMCLI" -g 802-11-wireless.ssid connection show "$nm" 2>/dev/null || true)"
+    [[ -n "$ssid" ]] || continue
+    printf '%s\n' "$seen" | grep -Fxq "$ssid" || continue
+    if printf '%s\n' "$active" | grep -Fxq "$nm"; then
+      echo "Fallback WiFi already active: $pid ($nm)"
+      return 0
+    fi
+    echo "Preferred not visible; connecting $pid ($ssid)"
+    if run_nmcli connection up "$nm"; then
+      return 0
+    fi
+  done < <(read_config ranked)
+  return 0
 }
 
 ssid_visible() {
@@ -267,6 +291,7 @@ cmd_boot() {
       echo "connection up failed; retrying..."
     else
       echo "waiting for preferred SSID '$preferred' ($i/$tries)..."
+      connect_visible_fallback "$preferred" || true
     fi
     sleep 5
   done

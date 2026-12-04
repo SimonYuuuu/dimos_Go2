@@ -16,6 +16,7 @@ Run as a script to replay recorded frames:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -28,7 +29,8 @@ SCORE_MIN = 0.45  # below this the walls are not recognised; odometry carries th
 EARN_FAR = 0.01  # score a move beyond 0.10 m / 1.5 deg must gain over the current pose
 EARN_WIDEN = 0.02  # score gain at the window edge that widens the next search
 STEP_XY, STEP_YAW = 0.15, 3.0  # most the published pose moves in one update (m, deg)
-DEAD_XY, DEAD_YAW = 0.01, 0.15  # smaller corrections are not published
+# Larger deadband: tiny TF publishes made the costmap/map appear to twist in Rerun.
+DEAD_XY, DEAD_YAW = 0.035, 0.45  # smaller corrections are not published
 SIG_XY_MIN, SIG_XY_MAX = 0.03, 0.35
 SIG_YAW_MIN, SIG_YAW_MAX = 0.4, 5.0
 DRIFT_XY_PER_M = 0.03  # odometry position drift, meters per meter walked
@@ -233,6 +235,10 @@ class Tracker:
         earned = best - seed
         if (out.need_xy > 0.10 or abs(need_yaw) > 1.5) and earned < EARN_FAR:
             return out
+        # Already well locked: ignore small residual peaks so the published TF (and
+        # the purple costmap in Rerun) stops twitching.
+        if seed >= 0.85 and out.need_xy < 0.08 and abs(need_yaw) < 1.0:
+            return out
 
         gain_xy = self.cov_xy @ np.linalg.inv(self.cov_xy + noise_xy)
         gain_yaw = self.sig_yaw**2 / (self.sig_yaw**2 + noise_yaw)
@@ -265,8 +271,15 @@ class Tracker:
             moved = math.hypot(dog[0] + step_xy[0] - sx, dog[1] + step_xy[1] - sy)
             turned = abs((dog_yaw + step_yaw - syaw + 180.0) % 360.0 - 180.0)
             if moved > gate[0] or turned > gate[1]:
-                out.kind = "gate"
-                return out
+                # Typed/nudge lock often sits on the wrong sheet of a doubled wall near
+                # the start (at_pose ~0.2 while a score~1 peak is ~1 m away). The
+                # departure HINT gate then freezes the gap. Escape once when the
+                # current pose is clearly wrong and the field peak is decisive.
+                weak_here = seed < 0.45
+                strong_alt = best >= 0.90 and earned >= 0.20 and out.need_xy <= 1.5
+                if not (weak_here and strong_alt):
+                    out.kind = "gate"
+                    return out
 
         # Scan in map: q' = R (q - dog) + dog + step. world<-map takes the inverse.
         fix = np.eye(4)
@@ -277,9 +290,36 @@ class Tracker:
         return out
 
 
+def posture_holds() -> bool:
+    """True while a scheduled patrol has the dog down, or while it is standing back up.
+
+    A prone scan does not match the standing map. Tracking through it walks the
+    confirmed pose off the walls. The next update after the dog is ready starts
+    from the new odometry sample, so the lie-down jerk is not integrated.
+    """
+    path = os.environ.get("PATROL_POSTURE_FILE", "").strip()
+    if not path:
+        return False
+    try:
+        data = json.loads(open(path, encoding="utf-8").read())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("request") == "down":
+        return True
+    return data.get("request") == "up" and data.get("ready") is not True
+
+
 def track_step(mod, msg, logger) -> None:
     """Called from CloudRelocalization._relocalize once a first lock exists."""
     from dimos.msgs.geometry_msgs.Transform import Transform
+
+    if posture_holds():
+        tracker = getattr(mod, "_field_tracker", None)
+        if tracker is not None:
+            tracker.odom = None
+        return
 
     odom_msg = getattr(mod, "_latest_odom", None)
     last = getattr(mod, "_settle_last", None)

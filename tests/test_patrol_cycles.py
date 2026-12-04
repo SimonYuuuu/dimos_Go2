@@ -286,6 +286,81 @@ class PatrolCycleTests(unittest.TestCase):
                 self.assertTrue(patrol.console_link_down())
         patrol._link_seen = False
 
+    def test_scheduled_wait_lies_down_and_stands_before_any_goal(self):
+        real = patrol.datetime
+
+        class Clock:
+            current = real(2026, 12, 2, 9, 59, 58)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+            strptime = staticmethod(real.strptime)
+            combine = staticmethod(real.combine)
+
+        with tempfile.TemporaryDirectory() as temp:
+            posture = Path(temp) / "posture.json"
+            status = Path(temp) / "status.json"
+            control = Path(temp) / "control.json"
+            control.write_text("{}")
+
+            def fake_sleep(seconds):
+                Clock.current += patrol.timedelta(seconds=seconds)
+                if not posture.is_file():
+                    return
+                pose = json.loads(posture.read_text(encoding="utf-8"))
+                if pose.get("request") == "up" and "ready" not in pose:
+                    posture.write_text(json.dumps({"request": "up", "ready": True}))
+
+            with patch.dict(os.environ, {"PATROL_POSTURE_FILE": str(posture)}), patch.object(
+                patrol, "datetime", Clock
+            ), patch.object(patrol.time, "sleep", fake_sleep), patch.object(
+                patrol, "SCHEDULE_SETTLE_S", 0.0
+            ):
+                started = patrol.wait_until("10:00", True, status, control)
+            pose = json.loads(posture.read_text(encoding="utf-8"))
+            state = json.loads(status.read_text(encoding="utf-8"))
+        self.assertTrue(started)
+        self.assertEqual(pose.get("request"), "up")
+        self.assertTrue(pose.get("ready"))
+        self.assertIn("已站稳", state["message"])
+
+    def test_scheduled_wait_does_not_start_when_stand_fails(self):
+        real = patrol.datetime
+
+        class Clock:
+            current = real(2026, 12, 2, 9, 59, 59)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+            strptime = staticmethod(real.strptime)
+            combine = staticmethod(real.combine)
+
+        with tempfile.TemporaryDirectory() as temp:
+            posture = Path(temp) / "posture.json"
+            status = Path(temp) / "status.json"
+            control = Path(temp) / "control.json"
+            control.write_text("{}")
+
+            def fake_sleep(seconds):
+                Clock.current += patrol.timedelta(seconds=1)
+                if posture.is_file():
+                    pose = json.loads(posture.read_text(encoding="utf-8"))
+                    if pose.get("request") == "up" and "ready" not in pose:
+                        posture.write_text(json.dumps({"request": "up", "ready": False}))
+
+            with patch.dict(os.environ, {"PATROL_POSTURE_FILE": str(posture)}), patch.object(
+                patrol, "datetime", Clock
+            ), patch.object(patrol.time, "sleep", fake_sleep):
+                started = patrol.wait_until("09:00", True, status, control)
+            state = json.loads(status.read_text(encoding="utf-8"))
+        self.assertFalse(started)
+        self.assertEqual(state["phase"], "error")
+        self.assertIn("没能站稳", state["message"])
+
     def test_path_wait_file_reports_a_fresh_stop(self):
         with tempfile.TemporaryDirectory() as temp:
             wait = Path(temp) / "path-wait.json"
